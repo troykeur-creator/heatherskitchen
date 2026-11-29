@@ -119,6 +119,16 @@ const CUTS = {
   },
 };
 
+// The everyday short list — the cuts most households actually cook. This is what
+// shows by default so the picker stays calm; the full catalog above is one tap away
+// via "More cuts," and anyone can set their own regulars in Tune.
+const COMMON_CUTS = {
+  beef: ["Ground Beef", "Chuck Roast", "Ribeye", "NY Strip", "Top Sirloin", "Stew Meat"],
+  pork: ["Boneless Pork Chops", "Pork Tenderloin", "Pork Butt (Boston Butt)", "Baby Back Ribs", "Ground Pork", "Bacon"],
+  chicken: ["Boneless Skinless Breast", "Bone-In Thighs", "Boneless Skinless Thighs", "Whole Chicken", "Drumsticks", "Ground Chicken"],
+};
+const allCutsFor = (animal) => CUTS[animal].primals.flatMap((p) => p.cuts);
+
 const ANIMAL_KEYS = ["beef", "pork", "chicken"];
 const PROTEINS = [
   { key: "beef", label: "Beef", Icon: Beef, blurb: "Steaks, roasts, braises" },
@@ -190,6 +200,30 @@ const cacheModule = (() => {
   const clear = () => { _cache = {}; try { localStorage.removeItem(CACHE_KEY); } catch {} };
   return { get, set, clear, load };
 })();
+
+// Remembers the dishes we've recently shown (per protein / pantry) so refreshes
+// bring genuinely new options instead of the same few recipes.
+const RECENT_KEY = "btt:recent:v1";
+const recentModule = (() => {
+  const load = () => { try { return JSON.parse(localStorage.getItem(RECENT_KEY) || "{}"); } catch { return {}; } };
+  const get = (bucket) => (load()[bucket] || []);
+  const add = (bucket, titles) => {
+    const all = load();
+    const merged = [...(titles || []).filter(Boolean), ...(all[bucket] || [])];
+    const seen = new Set(); const uniq = [];
+    for (const t of merged) { const k = String(t).toLowerCase().trim(); if (k && !seen.has(k)) { seen.add(k); uniq.push(t); } }
+    all[bucket] = uniq.slice(0, 15);
+    try { localStorage.setItem(RECENT_KEY, JSON.stringify(all)); } catch {}
+  };
+  return { get, add };
+})();
+
+// A little momentum: how many meals have been cooked from the app.
+const COOKED_KEY = "btt:cooked:v1";
+const cookedModule = {
+  count: () => { try { return parseInt(localStorage.getItem(COOKED_KEY) || "0", 10) || 0; } catch { return 0; } },
+  bump: () => { const n = cookedModule.count() + 1; try { localStorage.setItem(COOKED_KEY, String(n)); } catch {} return n; },
+};
 
 function sourcingRules(prefs) {
   const lines = [];
@@ -598,12 +632,12 @@ function buildGroundedPrompt({ animal, cut, prefs, ctx }) {
 
 THE CUT: ${cut} (${animal}), from a whole/half animal.
 THE COOK: cooks with ${methods}; ${timeRule}; spice level ${prefs.spice || "any"}; cuisines: ${prefs.cuisines.join(", ") || "open"}; serving ${prefs.servings}; pair vegetables ONLY from: ${veg}; avoid: ${prefs.avoid || "none"}. Season: ${ctx.season}.${prefs.occasion && prefs.occasion !== "Everyday" ? ` Tailor everything to a ${prefs.occasion}.` : ""}
-${pantryText(prefs)}${sourcingRules(prefs)}
+${pantryText(prefs)}${sourcingRules(prefs)}${ctx.recent && ctx.recent.length ? `\nVARIETY (IMPORTANT): You have recently shown this cook the dishes below — do NOT return any of these or close variations. Bring genuinely different recipes: ${ctx.recent.join("; ")}.` : ""}
 
 PROCESS:
 1. Use web_search to find genuinely well-reviewed recipes for this cut from reputable, established sources (major food publications, test kitchens, award-winning chefs/sites, and recipe sites that display star ratings and review counts). Use one focused search (two at most) — be efficient.
-2. Favor recipes that are clearly TOP-RATED or AWARD-WINNING: high star ratings (aim for 4.5+), large review counts, "best", editors' picks, or recognized awards.
-3. Pick the 3 best that can be cooked with the cook's approved equipment and adapted to their approved vegetables and time limit. Rank by a blend of the source's real rating and fit to this cook.
+2. Prefer recipes that are demonstrably LOVED by people who actually cooked them: high star ratings (aim 4.5+), a LARGE number of reviews, AND recent, enthusiastic comments. A recipe with many hundreds of reviews and glowing recent comments beats one with a perfect score but only a handful of reviews.
+3. Pick the 3 best that fit the cook's equipment, approved vegetables, and time limit — and make the three genuinely DIFFERENT from each other (different cuisines / methods / flavor profiles, not three takes on the same dish). Rank by a blend of the source's real rating and fit to this cook.
 
 HONESTY RULES:
 - Use ONLY real URLs returned by your searches. Never invent or guess a URL.
@@ -659,9 +693,9 @@ function buildGroundedPantryPrompt({ prefs, ctx }) {
 ON HAND — proteins: ${onHandProt || "(none listed)"}; produce/other: ${onHandVeg || "(none listed)"}.
 ${prefs.pantryStrict ? "STRICT: the recipe must be fully makeable from the on-hand items plus basic pantry staples (oil, salt, common kept spices)." : "They can grab a few common extras, but lean on what's on hand."}
 THE COOK: cooks with ${methods}; ${timeRule}; spice level ${prefs.spice || "any"}; serving ${prefs.servings}; avoid ${prefs.avoid || "none"}. Season: ${ctx.season}.
-${pantryText(prefs)}${sourcingRules(prefs)}
+${pantryText(prefs)}${sourcingRules(prefs)}${ctx.recent && ctx.recent.length ? `\nVARIETY (IMPORTANT): do NOT repeat these recently-shown dishes — bring different ones: ${ctx.recent.join("; ")}.` : ""}
 
-PROCESS: use web_search to find TOP-RATED / AWARD-WINNING recipes (aim 4.5+ stars, many reviews) that center on the on-hand proteins/produce. Use one focused search (two at most) and pick the best fits.
+PROCESS: use web_search to find recipes people genuinely LOVE — high ratings (aim 4.5+), many reviews, and enthusiastic recent comments — that center on the on-hand proteins/produce. Use one focused search (two at most), pick the best fits, and make the picks different from each other.
 
 RULES: include a recipe if it has a real source URL from a major reputable site (rating optional — use 0 if none shown). Never invent URLs. You MUST return at least 1 recipe — never an empty array. Copy imageUrl exactly, or leave empty. ${proteinLine()}
 
@@ -1098,11 +1132,16 @@ function dailyAffirmation() {
   const L = AFFIRMATIONS.length;
   return AFFIRMATIONS[((dayIndex % L) + L) % L];
 }
-function AffirmationFooter() {
+function AffirmationFooter({ cooked = 0 }) {
   const { q, a } = dailyAffirmation();
   return (
     <footer style={{ maxWidth: 1080, margin: "0 auto", padding: "30px 22px 48px", width: "100%", boxSizing: "border-box" }}>
       <div style={{ borderTop: `1px solid ${C.line}`, paddingTop: 26, textAlign: "center" }}>
+        {cooked > 0 && (
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 7, marginBottom: 18, padding: "6px 14px", borderRadius: 999, background: "#eef0e2", border: `1px solid ${C.line}`, color: C.ink, fontWeight: 700, fontSize: 13 }}>
+            <ChefHat size={15} color={C.sage} /> {cooked} meal{cooked > 1 ? "s" : ""} cooked with love
+          </div>
+        )}
         <div style={{ fontSize: 10.5, letterSpacing: ".18em", textTransform: "uppercase", fontWeight: 800, color: C.brassDeep, marginBottom: 12 }}>
           Today&rsquo;s affirmation
         </div>
@@ -1134,6 +1173,9 @@ function App() {
   const [animal, setAnimal] = useState(null);
   const [cut, setCut] = useState(null);
   const [step, setStep] = useState("protein"); // "protein" | "cut"
+  const [showMoreCuts, setShowMoreCuts] = useState(false); // reveal full cut catalog
+  const [cooked, setCooked] = useState(() => { try { return cookedModule.count(); } catch { return 0; } });
+  const logCooked = useCallback(() => { setCooked(cookedModule.bump()); }, []);
   const [recipes, setRecipes] = useState(null);
   const [loading, setLoading] = useState(false);
   const [groundingNow, setGroundingNow] = useState(false);
@@ -1314,7 +1356,7 @@ function App() {
     setRecipes(null);
     setNotice("");
     try {
-      const ctx = dayContext();
+      const ctx = { ...dayContext(), recent: recentModule.get(animal) };
       const key = (prefs.anthropicKey && prefs.anthropicKey.trim()) || ANTHROPIC_API_KEY;
       const cacheKey = `cut:${animal}:${cut}`;
       const digest = sourcingDigest(prefs);
@@ -1329,7 +1371,7 @@ function App() {
       }
       const out = await fetchGroundedRecipes(buildGroundedPrompt({ animal, cut, prefs, ctx }), key);
       if (!out.length) { setNotice("Couldn't verify enough top-rated recipes for that just now — try again, or pick a different cut."); }
-      else { cacheModule.set(cacheKey, out, digest); }
+      else { cacheModule.set(cacheKey, out, digest); recentModule.add(animal, out.map((r) => r.title)); }
       setRecipes(out);
       setOpen(0);
     } catch (e) {
@@ -1349,7 +1391,7 @@ function App() {
     setRecipes(null);
     setNotice("");
     try {
-      const ctx = dayContext();
+      const ctx = { ...dayContext(), recent: recentModule.get("pantry") };
       const key = (prefs.anthropicKey && prefs.anthropicKey.trim()) || ANTHROPIC_API_KEY;
       const digest = sourcingDigest(prefs);
       if (!forceRefresh) {
@@ -1364,7 +1406,7 @@ function App() {
       }
       const out = await fetchGroundedRecipes(buildGroundedPantryPrompt({ prefs, ctx }), key);
       if (!out.length) { setNotice("Couldn't verify a top-rated recipe from what's on hand just now — try adding another item or search a cut instead."); }
-      else { cacheModule.set("pantry", out, digest); }
+      else { cacheModule.set("pantry", out, digest); recentModule.add("pantry", out.map((r) => r.title)); }
       setRecipes(out);
       setOpen(0);
       if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1461,18 +1503,18 @@ function App() {
         <button
           className="hk-btn"
           onClick={() => setShowPlanner(true)}
-          style={{ width: "100%", display: "flex", alignItems: "center", gap: 13, padding: "15px 16px", marginBottom: 16, borderRadius: 16, cursor: "pointer", border: "none", background: `linear-gradient(135deg, ${C.oxblood}, ${C.oxbloodDeep})`, color: C.paper, textAlign: "left", boxShadow: "0 8px 22px rgba(114,60,31,.28)" }}
+          style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, padding: "12px 14px", marginBottom: 18, borderRadius: 14, cursor: "pointer", border: `1px solid ${C.line}`, background: "#fff", color: C.ink, textAlign: "left", boxShadow: "0 1px 6px rgba(36,28,23,.04)" }}
         >
-          <div style={{ width: 46, height: 46, borderRadius: 13, display: "grid", placeItems: "center", background: `linear-gradient(135deg, ${C.brass}, ${C.brassDeep})`, flexShrink: 0, boxShadow: "inset 0 0 0 2px rgba(255,255,255,.25)" }}>
-            <CalendarDays size={24} color="#fff" />
+          <div style={{ width: 38, height: 38, borderRadius: 11, display: "grid", placeItems: "center", background: C.paper2, border: `1px solid ${C.line}`, flexShrink: 0 }}>
+            <CalendarDays size={20} color={C.oxblood} />
           </div>
           <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 800, fontSize: 18, lineHeight: 1.1 }}>Meal Planner</div>
-            <div style={{ fontSize: 12.5, opacity: 0.9, marginTop: 3 }}>
-              {planSlotCount(plan) > 0 ? `${planSlotCount(plan)} meal${planSlotCount(plan) > 1 ? "s" : ""} planned · tap to manage & share` : "Plan breakfast, lunch & dinner for the week"}
+            <div style={{ fontFamily: FONT_DISPLAY, fontWeight: 700, fontSize: 16, lineHeight: 1.1, color: C.ink }}>Meal Planner</div>
+            <div style={{ fontSize: 12.5, color: C.inkSoft, marginTop: 2 }}>
+              {planSlotCount(plan) > 0 ? `${planSlotCount(plan)} meal${planSlotCount(plan) > 1 ? "s" : ""} planned · tap to manage & share` : "Plan the week when you're ready"}
             </div>
           </div>
-          <ChevronDown size={20} color="#fff" style={{ transform: "rotate(-90deg)", opacity: 0.85, flexShrink: 0 }} />
+          <ChevronDown size={18} color={C.inkSoft} style={{ transform: "rotate(-90deg)", flexShrink: 0 }} />
         </button>
 
         {/* Selector */}
@@ -1510,21 +1552,26 @@ function App() {
                 </div>
                 <ChevronDown size={18} color={C.inkSoft} style={{ transform: "rotate(-90deg)", flexShrink: 0 }} />
               </button>
-              <button
-                className={!loading ? "hk-btn" : ""}
-                onClick={() => (has ? runPantry() : setShowPantry(true))}
-                disabled={loading}
-                style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 9, padding: "13px", marginBottom: 16, borderRadius: 12, cursor: loading ? "default" : "pointer", border: `1.5px solid ${C.sage}`, background: has ? "#eef0e2" : "#fff", color: C.ink, fontWeight: 800, fontFamily: FONT_DISPLAY, fontSize: 15 }}
-              >
-                <ChefHat size={18} color={C.sage} />
-                {has ? "What can I make right now?" : "Add what's on hand to cook now"}
-              </button>
+              {has && (
+                <button
+                  className={!loading ? "hk-btn" : ""}
+                  onClick={() => runPantry()}
+                  disabled={loading}
+                  style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: "11px", marginBottom: 16, borderRadius: 12, cursor: loading ? "default" : "pointer", border: `1.5px solid ${C.sage}`, background: "#eef0e2", color: C.ink, fontWeight: 700, fontFamily: FONT_DISPLAY, fontSize: 14.5 }}
+                >
+                  <ChefHat size={17} color={C.sage} />
+                  Cook from what&rsquo;s on hand
+                </button>
+              )}
               </>
             );
           })()}
           {step === "protein" && (
             <div key="protein" className="pane-in">
-              <SectionTitle n="01" text="Choose your protein" />
+              <div style={{ marginBottom: 14, textAlign: "center" }}>
+                <h2 style={{ fontFamily: FONT_DISPLAY, fontWeight: 800, fontSize: 25, color: C.oxbloodDeep, margin: "2px 0 3px" }}>What&rsquo;s for dinner?</h2>
+                <div style={{ fontSize: 13, color: C.inkSoft }}>Pick a protein &mdash; you&rsquo;ll get three vetted recipes.</div>
+              </div>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12 }}>
                 {PROTEINS.map(({ key, label, Icon, blurb }, i) => {
                   const count = (prefs.preferredCuts || []).filter((p) => p.animal === key).length;
@@ -1532,7 +1579,7 @@ function App() {
                     <button
                       key={key}
                       className="hk-tile"
-                      onClick={() => { setAnimal(key); setCut(null); setStep("cut"); }}
+                      onClick={() => { setAnimal(key); setCut(null); setShowMoreCuts(false); setStep("cut"); }}
                       style={{
                         animationDelay: `${i * 0.07}s`,
                         display: "flex", flexDirection: "column", alignItems: "center", gap: 9,
@@ -1560,8 +1607,9 @@ function App() {
 
           {step === "cut" && animal && (() => {
             const rotation = (prefs.preferredCuts || []).filter((p) => p.animal === animal).map((p) => p.cut);
-            const cutList = rotation.length ? rotation : CUTS[animal].primals.flatMap((p) => p.cuts);
-            const usingFallback = rotation.length === 0;
+            const base = rotation.length ? rotation : COMMON_CUTS[animal];
+            const moreList = allCutsFor(animal).filter((c) => !base.includes(c));
+            const cutList = showMoreCuts ? [...base, ...moreList] : base;
             return (
               <div key={"cut-" + animal} className="pane-in">
                 <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
@@ -1599,10 +1647,15 @@ function App() {
                   })}
                 </div>
 
-                {usingFallback && (
-                  <p style={{ fontSize: 12.5, color: C.inkSoft, marginTop: 12, marginBottom: 0 }}>
-                    Showing all {CUTS[animal].label.toLowerCase()} cuts. Pick your regulars in <b style={{ color: C.oxblood }}>Tune</b> to shorten this list.
-                  </p>
+                {moreList.length > 0 && (
+                  <button
+                    className="hk-btn"
+                    onClick={() => setShowMoreCuts((v) => !v)}
+                    style={{ marginTop: 12, display: "inline-flex", alignItems: "center", gap: 6, padding: "8px 14px", borderRadius: 999, border: `1.5px dashed ${C.line}`, background: "transparent", color: C.oxblood, fontWeight: 700, fontSize: 13, cursor: "pointer" }}
+                  >
+                    {showMoreCuts ? "Show fewer" : `More ${CUTS[animal].label.toLowerCase()} cuts`}
+                    <ChevronDown size={15} style={{ transform: showMoreCuts ? "rotate(180deg)" : "none", transition: "transform .15s" }} />
+                  </button>
                 )}
 
                 {(() => {
@@ -1692,6 +1745,7 @@ function App() {
                   onFav={() => toggleFav(r)}
                   onPrint={() => printIt(r)}
                   onAddToPlan={(rec) => setPlanTarget(rec)}
+                  onCooked={logCooked}
                 />
               ))}
             </div>
@@ -1699,7 +1753,7 @@ function App() {
         )}
       </main>
 
-      <AffirmationFooter />
+      <AffirmationFooter cooked={cooked} />
 
       {showPrefs && <PrefsModal prefs={prefs} onSave={savePrefs} onClose={() => setShowPrefs(false)} ready={ready} storageOk={storageOk} />}
       {showFavs && (
@@ -3022,7 +3076,7 @@ function InteractiveCookMode({ r, onClose }) {
   );
 }
 
-function RecipeCard({ r, index, open, onToggle, faved, onFav, animal, favView, onPrint, onAddToPlan }) {
+function RecipeCard({ r, index, open, onToggle, faved, onFav, animal, favView, onPrint, onAddToPlan, onCooked }) {
   const top = index === 0 && !favView;
   const [toast, setToast] = useState("");
   const [activeCookMode, setActiveCookMode] = useState(false);
@@ -3068,6 +3122,11 @@ function RecipeCard({ r, index, open, onToggle, faved, onFav, animal, favView, o
         )}
         {/* action buttons */}
         <div style={{ position: "absolute", right: 10, top: 10, display: "flex", gap: 7 }}>
+          {onCooked && (
+            <button onClick={() => { onCooked(); setToast("Logged — nice!"); setTimeout(() => setToast(""), 1500); }} title="I cooked this" style={iconBtn}>
+              <ChefHat size={17} color={C.sage} />
+            </button>
+          )}
           <button onClick={onShare} title="Share or copy recipe" style={iconBtn}>
             <Share2 size={17} color={C.ink} />
           </button>
@@ -3383,6 +3442,7 @@ function PrefsModal({ prefs, onSave, onClose, ready, storageOk }) {
   const [saved, setSaved] = useState(false);
   const [newSpice, setNewSpice] = useState("");
   const [tab, setTab] = useState("food");
+  const [showAdv, setShowAdv] = useState(false);
   const addSpice = () => {
     const n = (newSpice || "").trim();
     if (!n) return;
@@ -3581,6 +3641,15 @@ function PrefsModal({ prefs, onSave, onClose, ready, storageOk }) {
           See current model names <ExternalLink size={12} />
         </a>
       </Field>
+      <button
+        className="hk-btn"
+        onClick={() => setShowAdv((v) => !v)}
+        style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "11px 14px", margin: "4px 0 10px", borderRadius: 12, border: `1px solid ${C.line}`, background: "#fff", color: C.inkSoft, fontWeight: 700, fontSize: 13.5, cursor: "pointer" }}
+      >
+        <span>Advanced &mdash; shared list &amp; photo helpers (optional)</span>
+        <ChevronDown size={17} style={{ transform: showAdv ? "rotate(180deg)" : "none", transition: "transform .15s", flexShrink: 0 }} />
+      </button>
+      {showAdv && (<>
       <Field label="Send to AnyList — bridge URL (optional)">
         <div style={{ fontSize: 12.5, color: C.inkSoft, lineHeight: 1.45 }}>
           One-tap push of your grocery list into a shared AnyList (no copy-paste). Deploy the small AnyList bridge (free Node host — setup steps provided), then paste its URL here. If you set a secret, include it as <b>?key=YOURSECRET</b>. A &ldquo;Send to AnyList&rdquo; button then appears on the grocery list.
@@ -3628,6 +3697,7 @@ function PrefsModal({ prefs, onSave, onClose, ready, storageOk }) {
           Priority: your imported photo → exact source photo → Pexels photo → generated image → color banner. Each falls back automatically.
         </div>
       </Field>
+      </>)}
 
       <PrefSection title="Maintenance" hint="Recipe results are cached to speed things up and avoid repeats. Clear them to force fresh searches." />
       <button className="hk-btn" onClick={() => { cacheModule.clear(); alert("Saved recipe results cleared."); }} style={{ width: "100%", padding: "11px", marginBottom: 18, borderRadius: 12, border: "1px solid " + C.line, background: "#fff", color: C.oxbloodDeep, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
